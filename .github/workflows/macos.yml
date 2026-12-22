@@ -22,3 +22,5 @@ jobs:
         run: bash tests/test_ui.sh
       - name: Build and verify the app
         run: bash mac/build.sh
+      - name: Package the app as a release does
+        run: bash mac/package.sh

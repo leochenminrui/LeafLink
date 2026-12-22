@@ -12,6 +12,12 @@ LeafLink is an independent, open-source macOS app. It uses [Overleaf’s officia
 
 LeafLink follows macOS by default. Use the globe to choose English, Simplified Chinese, or Japanese. LeafLink remembers your choice.
 
+## Install
+
+Download the ZIP from the [latest release](https://github.com/leochenminrui/LeafLink/releases/latest), unzip it, and move LeafLink to Applications. It runs on Apple silicon and Intel Macs with macOS 13 or later, and needs the Xcode Command Line Tools for Python and Git (`xcode-select --install`).
+
+LeafLink is not notarized by Apple, so macOS blocks the first launch of each version you download. Try to open it once, then click **Open Anyway** under **System Settings → Privacy & Security**.
+
 ## Install from source
 
 Requires macOS 13 or later and the Xcode Command Line Tools. If needed, install them first with `xcode-select --install`.

@@ -1,0 +1,138 @@
+name: Release
+
+# Publishes a release after a release PR is merged: when the macOS workflow passes on main and
+# CHANGELOG.md has a section for the version in mac/Info.plist that is not published yet, this builds
+# the app from the release commit, checks it, creates the tag and publishes the GitHub release.
+# Otherwise it does nothing. Later passing runs on main retry a release that failed.
+# To retry by hand: Actions → Release → Run workflow. With dry_run it builds the latest main and keeps
+# the result as an artifact without publishing. See docs/RELEASING.md.
+
+on:
+  workflow_run:
+    workflows: [macOS]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build the latest main without publishing anything
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # One release at a time. Runs that cannot release must not replace a waiting one.
+  group: >-
+    ${{ inputs.dry_run && 'release-dry-run'
+        || (github.event_name == 'workflow_dispatch'
+            || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')) && 'release'
+        || format('release-skip-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # Only passing pushes to main or a manual run on main; never pull requests or forks.
+    if: >-
+      github.ref == 'refs/heads/main' && !github.event.repository.fork &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      release: ${{ steps.find.outputs.release }}
+      sha: ${{ steps.find.outputs.sha }}
+      tag: ${{ steps.find.outputs.tag }}
+      version: ${{ steps.find.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether to release
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [ "$DRY_RUN" = true ]; then flags+=(--dry-run); fi
+          python3 -B scripts/prepare_release.py check --repo "$GITHUB_REPOSITORY" "${flags[@]}" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Write the release notes
+        run: |
+          mkdir -p build/release
+          /usr/bin/python3 -B scripts/prepare_release.py notes | tee build/release/notes.md
+      - name: Build, package and check the app
+        run: bash mac/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LeafLink-release
+          path: build/release/
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: LeafLink-release
+          path: out
+      - name: Draft, upload, check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.check.outputs.sha }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip="LeafLink-$VERSION-macOS-universal.zip"
+          (cd out && sha256sum -c "$zip.sha256")
+          tag_commit() {
+            git ls-remote "https://github.com/$GH_REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n1 | cut -f1
+          }
+          existing=$(tag_commit)
+          if [ -n "$existing" ] && [ "$existing" != "$SHA" ]; then
+            echo "::error::Tag $TAG points at $existing, not at the release commit $SHA"; exit 1
+          fi
+          # Drafts left by a failed run are replaced; a published release is never touched.
+          releases=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+                       --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')
+          while read -r id draft; do
+            [ -n "$id" ] || continue
+            [ "$draft" = true ] || { echo "::error::$TAG is already published"; exit 1; }
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done <<<"$releases"
+
+          # GitHub creates the tag when the draft is published, so until then nothing is public.
+          gh release create "$TAG" --draft --target "$SHA" --title "LeafLink $VERSION" \
+            --notes-file out/notes.md "out/$zip" "out/$zip.sha256"
+          gh release download "$TAG" -D uploaded
+          cmp "uploaded/$zip" "out/$zip"
+          cmp "uploaded/$zip.sha256" "out/$zip.sha256"
+          gh release edit "$TAG" --target "$SHA" --draft=false --latest
+          [ "$(tag_commit)" = "$SHA" ] || { echo "::error::Published, but $TAG is not at $SHA"; exit 1; }
+          echo "::notice::Published https://github.com/$GH_REPO/releases/tag/$TAG"
