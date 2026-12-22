@@ -215,7 +215,8 @@ private struct ProjectRow: View {
     private var detail: String {
         let folder = model.folder.isEmpty ? model.displayName : model.folder
         if let date = model.lastSuccess {
-            return folder + "\n" + L("上次同步 {0}", date.formatted(date: .abbreviated, time: .shortened))
+            let style = Date.FormatStyle(date: .abbreviated, time: .shortened).locale(language.selection.locale)
+            return folder + "\n" + L("上次同步 {0}", date.formatted(style))
         }
         return folder
     }

@@ -12,6 +12,10 @@ enum Language: String, CaseIterable {
         }
     }
 
+    var locale: Locale {
+        self == .system ? .autoupdatingCurrent : Locale(identifier: rawValue)
+    }
+
     func resolved(_ preferred: [String] = Locale.preferredLanguages) -> Language {
         guard self == .system else { return self }
         for tag in preferred {
@@ -44,10 +48,13 @@ struct LanguagePicker: View {
     var body: some View {
         Menu {
             Picker(L("语言"), selection: $language.selection) {
-                ForEach(Language.allCases, id: \.self) { option in
+                Text(Language.system.name).tag(Language.system)
+                ForEach(Language.allCases.dropFirst(), id: \.self) { option in
                     Text(option.name).tag(option)
                 }
             }.pickerStyle(.inline)
+            // AppKit otherwise keeps the previous localized menu item titles.
+            .id(language.selection)
         } label: {
             Label(L("语言"), systemImage: "globe")
         }
