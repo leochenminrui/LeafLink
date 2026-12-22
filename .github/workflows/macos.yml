@@ -1,0 +1,24 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the sync engine and offline demo
+        run: /usr/bin/python3 -B -m unittest discover -s tests -v
+      - name: Check Swift controllers
+        run: bash tests/test_ui.sh
+      - name: Build and verify the app
+        run: bash mac/build.sh
