@@ -132,6 +132,25 @@ class SyncTests(GitFixture):
         self.assertEqual(self.cloud("main.tex"), b"local version")
         self.assertEqual((self.local / "refs.bib").read_bytes(), b"remote version")
 
+    def test_compare_aligned_rows_and_bounded_preview(self):
+        name = "main.tex"
+        write(self.local, name, b"Intro\n+real text\n" + BASE.split(b"\n", 1)[1])
+        item = self.project.preview()["items"][0]
+        self.assertEqual(item["diff"][0]["remote"], "Intro")
+        self.assertFalse(item["diff"][0]["changed"])
+        self.assertEqual(item["diff"][1], {"local": "+real text", "localLine": 2, "changed": True})
+        self.assertEqual(item["diff"][2]["remoteLine"], 2)
+        self.assertEqual(item["diff"][2]["localLine"], 3)
+        write(self.local, name, BASE.rstrip())
+        self.assertTrue(self.project.preview()["items"][0]["diff"][-1]["ending"])
+        write(self.local, name, b"x" * 900 + b"\n" * 150)
+        item = self.project.preview()["items"][0]
+        self.assertEqual(len(item["diff"]), 120)
+        self.assertTrue(item["truncated"])
+        self.assertTrue(item["diff"][0]["local"].endswith("…"))
+        self.assertEqual(item["localSize"], 1050)
+        self.assertEqual(item["remoteSize"], len(BASE))
+
     def test_disjoint_edits_in_same_file_merge(self):
         self.initial_sync()
         write(self.local, "main.tex", BASE.replace(b"Intro", b"Local intro"))
@@ -175,6 +194,11 @@ class SyncTests(GitFixture):
                 pending = self.project.sync()
                 self.assertEqual(actions(pending), {"one.tex": "delete_remote",
                                                     "two.tex": "delete_local"})
+                items = {i["path"]: i for i in pending}
+                self.assertEqual(items["one.tex"]["diff"], [{"remote": "one", "remoteLine": 1, "changed": True}])
+                self.assertIsNone(items["one.tex"]["localSize"])
+                self.assertEqual(items["two.tex"]["diff"], [{"local": "two", "localLine": 1, "changed": True}])
+                self.assertIsNone(items["two.tex"]["remoteSize"])
                 self.assertEqual(self.cloud("one.tex"), b"one")
                 self.assertEqual((self.local / "two.tex").read_bytes(), b"two")
                 self.project.resolve("one.tex", "remote" if restore else "local")
@@ -184,6 +208,9 @@ class SyncTests(GitFixture):
                     self.assertEqual((self.local / name).exists(), restore)
                     self.assertEqual(name in self.cloud_files(), restore)
                 git(self.web, "pull", "--ff-only", "origin", "main")
+        backups = self.project.session / "backups"
+        self.assertEqual(next(backups.glob("*/网页/one.tex")).read_bytes(), b"one")
+        self.assertEqual(next(backups.glob("*/本地/two.tex")).read_bytes(), b"two")
 
     def test_local_git_is_untouched_and_compiler_outputs_stay_local(self):
         git(self.local, "init", "-q", "-b", "draft")
@@ -216,10 +243,27 @@ class SyncTests(GitFixture):
         write(self.local, name, b"\x89PNG\0b")
         write(self.web, name, b"\x89PNG\0c")
         self.publish()
-        self.assertEqual(actions(self.project.sync()), {name: "conflict"})
+        pending = self.project.sync()
+        self.assertEqual(actions(pending), {name: "conflict"})
+        self.assertNotIn("diff", pending[0])
+        self.assertEqual(Path(pending[0]["remotePath"]).read_bytes(), b"\x89PNG\0c")
         self.project.resolve(name, "remote")
         self.assertEqual(self.project.sync(), [])
         self.assertEqual((self.local / name).read_bytes(), b"\x89PNG\0c")
+
+    def test_large_and_empty_files_before_deletion(self):
+        write(self.web, "empty.tex", b"")
+        self.publish()
+        self.initial_sync()
+        (self.local / "empty.tex").unlink()
+        (self.web / "main.tex").unlink()
+        self.publish()
+        write(self.local, "main.tex", b"Notes\n" + b"a" * 600000)
+        items = {i["path"]: i for i in self.project.preview()["items"]}
+        self.assertEqual(items["empty.tex"]["remoteSize"], 0)
+        self.assertEqual(items["empty.tex"]["diff"], [])
+        self.assertTrue(items["main.tex"]["truncated"])
+        self.assertEqual(items["main.tex"]["diff"][0]["local"], "Notes")
 
     def test_single_writer(self):
         self.initial_sync()

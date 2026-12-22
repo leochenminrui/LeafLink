@@ -101,8 +101,28 @@ private final class TypesetJob {
         try process.run()
     }
 
-    func wait(_ complete: @escaping @MainActor (Int32, String, Data?) -> Void) {
+    func wait(progress: @escaping @MainActor (String) -> Void,
+              complete: @escaping @MainActor (Int32, String, Data?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            // Sample only the tail. Keep the full stream for the final log, even
+            // when a compiler produces thousands of lines in a short burst.
+            if let reader = try? FileHandle(forReadingFrom: stream) {
+                defer { try? reader.close() }
+                var seen: UInt64 = 0
+                while process.isRunning {
+                    if let size = try? reader.seekToEnd(), size != seen {
+                        seen = size
+                        try? reader.seek(toOffset: size > 8192 ? size - 8192 : 0)
+                        if let bytes = try? reader.read(upToCount: 8192),
+                           let last = String(decoding: bytes, as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isNewline).last {
+                            let line = String(last.suffix(512))
+                            DispatchQueue.main.async { progress(line) }
+                        }
+                    }
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+            }
             process.waitUntilExit()
             let code = process.terminationStatus
             let tex = temp.appendingPathComponent(stem + ".log")
@@ -133,6 +153,7 @@ private final class TypesetJob {
     @Published private(set) var status = ""
     @Published private(set) var error = ""
     @Published private(set) var log = ""
+    @Published private(set) var latestLine = ""
     @Published var showLog = false
     @Published var compiler = ""
     @Published var offline = false
@@ -147,17 +168,19 @@ private final class TypesetJob {
         let stem = (selected as NSString).lastPathComponent as NSString
         return output.appendingPathComponent(stem.deletingPathExtension + ".pdf")
     }
-    let engines: [URL] = ["tectonic", "latexmk"].compactMap { tool in
+    let engines: [URL]
+    private static let installed: [URL] = ["tectonic", "latexmk"].compactMap { tool in
         ["/opt/homebrew/bin/", "/usr/local/bin/", "/Library/TeX/texbin/", "/usr/bin/"]
             .map { URL(fileURLWithPath: $0 + tool) }
             .first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    init(cache: URL? = nil, defaults: UserDefaults = .standard) {
+    init(cache: URL? = nil, defaults: UserDefaults = .standard, engines: [URL]? = nil) {
         self.defaults = defaults
+        self.engines = engines ?? Self.installed
         self.cache = cache ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LeafLink/Typeset")
-        compiler = engines.first?.lastPathComponent ?? ""
+        compiler = self.engines.first?.lastPathComponent ?? ""
     }
 
     func load(_ folder: String) {
@@ -172,6 +195,7 @@ private final class TypesetJob {
             document = nil
             status = ""
             log = ""
+            latestLine = ""
             error = ""
             showLog = false
         }
@@ -245,14 +269,19 @@ private final class TypesetJob {
         showLog = false
         log = ""
         do {
+            let offlineTectonic = offline && tool.lastPathComponent == "tectonic"
             let run = try TypesetJob(source: source, compiler: tool, cache: output, offline: offline)
             job = run
             busy = true
             status = "正在编译…"
-            run.wait { [weak self] code, text, pdf in
+            run.wait(progress: { [weak self] line in
+                guard let self, self.job === run, !run.cancelled else { return }
+                self.latestLine = line
+            }) { [weak self] code, text, pdf in
                 guard let self, self.job === run else { return }
                 self.job = nil
                 self.busy = false
+                self.latestLine = ""
                 self.log = text
                 if run.cancelled {
                     self.status = "已取消"
@@ -260,7 +289,7 @@ private final class TypesetJob {
                 }
                 guard code == 0, let pdf, let doc = PDFDocument(data: pdf), doc.pageCount > 0 else {
                     self.status = self.document == nil ? "编译失败" : "仍显示上次成功的 PDF"
-                    self.error = Self.diagnose(text)
+                    self.error = Self.diagnose(text, offlineTectonic: offlineTectonic)
                     return
                 }
                 do {
@@ -280,18 +309,25 @@ private final class TypesetJob {
 
     func cancel() { job?.cancel() }
 
-    private static func diagnose(_ log: String) -> String {
-        if log.contains("bundle isn't cached") || log.contains("tectonic-format-latex.tex") {
-            return "Tectonic 离线缓存不完整。请先在允许联网时准备所需的宏包。"
-        }
+    private static func diagnose(_ log: String, offlineTectonic: Bool) -> String {
         if log.contains("sandbox-exec:") {
             return "系统未能启用网络沙箱，已停止离线编译。"
         }
-        let lines = log.split(whereSeparator: \.isNewline).map(String.init)
-        let candidate = lines.first(where: {
-            $0.hasPrefix("error:") || $0.hasPrefix("!") ||
-                $0.range(of: #"\.tex:\d+:"# , options: .regularExpression) != nil
+        let lines = log.split(whereSeparator: \.isNewline)
+        // Tectonic also mentions its format file during successful initialization.
+        // Prefer a source location over generic engine errors and cache hints.
+        let source = lines.first(where: {
+            $0.contains(".tex:") && !$0.hasPrefix("warning:") && !$0.hasPrefix("note:") &&
+                $0.range(of: #"\.tex:\d+:"#, options: .regularExpression) != nil
         })
+        if source == nil && offlineTectonic && (log.contains("bundle isn't cached") || lines.contains(where: {
+            $0.contains("tectonic-format-latex.tex") &&
+                $0.range(of: #"(?i)not found|can't find|could not open|failed to open|not cached"#,
+                         options: .regularExpression) != nil
+        })) {
+            return "Tectonic 离线缓存不完整。请先在允许联网时准备所需的宏包。"
+        }
+        let candidate = source ?? lines.first { $0.hasPrefix("error:") || $0.hasPrefix("!") }
         guard let candidate else { return "未生成可预览的 PDF，请检查主文件及编译日志。" }
         return String(candidate.replacingOccurrences(of: "error: ", with: "").prefix(250))
     }
@@ -402,6 +438,11 @@ private struct TypesetCanvas: NSViewRepresentable {
         HStack(spacing: 16) {
             Text(localizedMessage(model.status)).lineLimit(1).help(localizedMessage(model.status))
                 .monospacedDigit().foregroundStyle(Color.primary.opacity(0.67))
+                .fixedSize(horizontal: model.busy, vertical: false)
+            if model.busy && !model.latestLine.isEmpty {
+                Text(verbatim: model.latestLine).font(.system(.caption, design: .monospaced))
+                    .lineLimit(1).truncationMode(.middle).help(model.latestLine)
+            }
             Spacer(minLength: 0)
             if let doc = model.document, !model.showLog {
                 Text(doc.pageCount == 1 ? L("1 页") : L("{0} 页", doc.pageCount))

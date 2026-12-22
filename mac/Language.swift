@@ -16,7 +16,7 @@ enum Language: String, CaseIterable {
         self == .system ? .autoupdatingCurrent : Locale(identifier: rawValue)
     }
 
-    func resolved(_ preferred: [String] = Locale.preferredLanguages) -> Language {
+    func resolved(_ preferred: [String] = AppLanguage.systemLanguages) -> Language {
         guard self == .system else { return self }
         for tag in preferred {
             switch tag.split(separator: "-").first {
@@ -34,12 +34,26 @@ enum Language: String, CaseIterable {
 final class AppLanguage: ObservableObject {
     static let shared = AppLanguage()
     private static let key = "leaflink.language"
+    // Ignore this app's own override when switching back to System Default.
+    static let systemLanguages = UserDefaults.standard
+        .persistentDomain(forName: UserDefaults.globalDomain)?["AppleLanguages"] as? [String] ?? Locale.preferredLanguages
     @Published var selection: Language {
-        didSet { UserDefaults.standard.set(selection.rawValue, forKey: Self.key) }
+        didSet {
+            let defaults = UserDefaults.standard
+            defaults.set(selection.rawValue, forKey: Self.key)
+            // AppKit reads this app-specific preference when it builds native
+            // menus at launch. Never write to the system-wide language list.
+            if selection == .system { defaults.removeObject(forKey: "AppleLanguages") }
+            else { defaults.set([selection.rawValue], forKey: "AppleLanguages") }
+        }
     }
     private init() {
         selection = Language(rawValue: UserDefaults.standard.string(forKey: Self.key) ?? "") ?? .system
     }
+}
+
+var menuLanguageHint: String {
+    L("应用语言已切换。部分 macOS 菜单将在重新打开 LeafLink 后更新。")
 }
 
 struct LanguagePicker: View {

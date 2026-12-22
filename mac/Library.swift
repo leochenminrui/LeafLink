@@ -1,13 +1,61 @@
 import AppKit
 import Combine
+import ServiceManagement
+import UserNotifications
 import SwiftUI
 
 enum WorkspaceTab: String, CaseIterable {
     case sync = "同步", files = "文件", typeset = "编译与 PDF"
 }
 
+private let welcomeKey = "LeafLink.completedWelcome"
 private let libraryKey = "LeafLink.library.projectIDs"
 private let selectionKey = "LeafLink.library.selectedID"
+
+// The most urgent inactive project wins over running projects in the menu bar.
+private enum ProjectIndicator: Int {
+    case attention, retry, paused, preview, disconnected, connecting, running
+
+    var icon: String {
+        switch self {
+        case .attention: return "exclamationmark.triangle"
+        case .retry: return "clock.arrow.circlepath"
+        case .paused: return "pause.circle"
+        case .preview: return "doc.text.magnifyingglass"
+        case .disconnected: return "bolt.slash"
+        case .connecting: return "ellipsis.circle"
+        case .running: return "arrow.triangle.2.circlepath"
+        }
+    }
+}
+
+private extension SyncModel {
+    var indicator: ProjectIndicator {
+        if !issue.isEmpty || blocked || pending > 0 { return .attention }
+        if status == "retry" { return .retry }
+        if paused { return .paused }
+        if page == .preview { return .preview }
+        if page == .setup { return busy ? .connecting : .disconnected }
+        return status == "watching" ? .running : .disconnected
+    }
+
+    var indicatorTitle: String {
+        switch indicator {
+        case .attention: return L("需要处理")
+        case .retry: return L("等待重试")
+        case .paused: return L("已暂停")
+        case .preview: return L("预览中，未同步")
+        case .disconnected: return L("未连接")
+        case .connecting: return L("正在连接")
+        case .running: return stateTitle
+        }
+    }
+
+    var isBlankDraft: Bool {
+        !saved && !isDemo && folder.isEmpty && address.isEmpty && token.isEmpty && customName.isEmpty
+            && !createCopy && downloadName.isEmpty && delay == "5" && interval == "90" && remember
+    }
+}
 
 // Each project owns its own worker. Sidebar, menu bar and detail panes share these
 // exact models; changing the selected project never stops an existing session.
@@ -15,7 +63,10 @@ private let selectionKey = "LeafLink.library.selectedID"
     @Published private(set) var projects: [SyncModel]
     @Published private(set) var selectedID: UUID
     @Published var tab: WorkspaceTab = .sync
+    @Published private(set) var showingWelcome: Bool
     @Published var showSidebar = true
+    @Published var sidebarOverlay = false
+    @Published private(set) var compact = false
     @Published var showGuide = false
     @Published private(set) var shuttingDown = false
 
@@ -36,11 +87,9 @@ private let selectionKey = "LeafLink.library.selectedID"
             let project = SyncModel(id: id)
             if project.saved { loaded.append(project) }
         }
-        if loaded.isEmpty {
-            let project = SyncModel()
-            project.startDemo()
-            loaded.append(project)
-        }
+        showingWelcome = loaded.isEmpty && !defaults.bool(forKey: welcomeKey)
+        if loaded.isEmpty { loaded.append(SyncModel()) }
+        else { defaults.set(true, forKey: welcomeKey) }
         let previous = defaults.string(forKey: selectionKey)
         projects = loaded
         selectedID = loaded.first(where: { $0.id.uuidString == previous })?.id ?? loaded[0].id
@@ -50,17 +99,36 @@ private let selectionKey = "LeafLink.library.selectedID"
     }
 
     var selected: SyncModel { projects.first { $0.id == selectedID } ?? projects[0] }
-    var activeCount: Int {
-        projects.filter { $0.page == .active && !$0.paused && !$0.blocked }.count
-    }
-    var activityLabel: String {
-        let count = activeCount
-        if count == 0 { return L("没有运行中的同步") }
-        return count == 1 ? L("1 个项目同步中") : L("{0} 个项目同步中", count)
-    }
+    var activeCount: Int { projects.filter { $0.indicator == .running }.count }
     var pausedCount: Int { projects.filter { $0.paused }.count }
-    var requiresAttention: Bool {
-        projects.contains { $0.blocked || $0.pending > 0 || !$0.issue.isEmpty || $0.status == "retry" }
+    var canPause: Bool {
+        projects.contains { $0.page == .active && !$0.paused && !$0.blocked }
+    }
+    var hasDrafts: Bool {
+        projects.contains { !$0.saved && !$0.isDemo && !$0.isBlankDraft }
+    }
+    var statusIcon: String {
+        projects.map(\.indicator).min { $0.rawValue < $1.rawValue }?.icon ?? ProjectIndicator.disconnected.icon
+    }
+
+    var activityLabel: String {
+        let running = activeCount
+        if projects.count == 1 && running == 0 { return selected.indicatorTitle }
+        let stopped = projects.count - running
+        if stopped > 0 { return L("{0} 个同步中 · {1} 个未同步", running, stopped) }
+        return running == 1 ? L("1 个项目同步中") : L("{0} 个项目同步中", running)
+    }
+
+    // Distinguish address-only drafts without exposing any portion of their URL.
+    func title(for project: SyncModel) -> String {
+        guard !project.saved && !project.isDemo && projects.count > 1 else { return project.displayName }
+        let drafts = projects.reversed().filter {
+            !$0.isDemo && !$0.saved && $0.customName.isEmpty && ($0.folder.isEmpty || $0.createCopy)
+        }
+        if drafts.count > 1, let index = drafts.firstIndex(where: { $0.id == project.id }) {
+            return L("新项目 {0}", index + 1)
+        }
+        return project.displayName
     }
     var isWriting: Bool { projects.contains { $0.busy && $0.page != .setup } }
 
@@ -71,6 +139,7 @@ private let selectionKey = "LeafLink.library.selectedID"
     }
 
     private func observe(_ project: SyncModel) {
+        project.library = self
         subscriptions[project.id] = project.objectWillChange.sink { [weak self] in
             guard let self, !self.refreshQueued else { return }
             self.refreshQueued = true
@@ -83,6 +152,24 @@ private let selectionKey = "LeafLink.library.selectedID"
                 self.objectWillChange.send()
             }
         }
+    }
+
+    // Show the sidebar name when possible. The worker still enforces locks
+    // across processes and aliases, even if two connections race each other.
+    func duplicateIssue(for draft: SyncModel, projectID: String) -> String? {
+        let open = projects.filter { $0 !== draft && !$0.isDemo && $0.page != .setup }
+        if let other = open.first(where: { $0.address == "https://www.overleaf.com/project/" + projectID }) {
+            return "项目地址已由「\(other.displayName)」使用。请先断开该项目。"
+        }
+        let candidate = URL(fileURLWithPath: draft.selectedFolder, isDirectory: true).resolvingSymlinksInPath().pathComponents
+        for other in open {
+            guard let path = other.projectFolder?.resolvingSymlinksInPath().pathComponents else { continue }
+            // A download may share a parent with another paper, but cannot be inside one.
+            if candidate.starts(with: path) || (!draft.createCopy && path.starts(with: candidate)) {
+                return "目录与「\(other.displayName)」重叠。请选择独立目录，或先断开该项目。"
+            }
+        }
+        return nil
     }
 
     private func persist() {
@@ -100,8 +187,24 @@ private let selectionKey = "LeafLink.library.selectedID"
         }
     }
 
+    func updateWidth(_ width: CGFloat) {
+        let narrow = width < 1009
+        guard narrow != compact else { return }
+        sidebarOverlay = false
+        compact = narrow
+    }
+
+    func toggleSidebar() {
+        if compact { sidebarOverlay.toggle() } else { showSidebar.toggle() }
+    }
+
     func select(_ project: SyncModel) {
         guard projects.contains(where: { $0.id == project.id }) else { return }
+        if showingWelcome {
+            showingWelcome = false
+            defaults.set(true, forKey: welcomeKey)
+        }
+        sidebarOverlay = false
         selectedID = project.id
         tab = .sync
         persist()
@@ -114,8 +217,7 @@ private let selectionKey = "LeafLink.library.selectedID"
 
     func add() {
         if let blank = projects.first(where: {
-            !$0.isDemo && !$0.saved && !$0.busy && $0.page == .setup && $0.folder.isEmpty
-                && $0.address.isEmpty && $0.token.isEmpty && $0.customName.isEmpty
+            $0.isBlankDraft && !$0.busy && $0.page == .setup
         }) {
             select(blank)
             return
@@ -130,6 +232,11 @@ private let selectionKey = "LeafLink.library.selectedID"
         if let existing = projects.first(where: { $0.isDemo }) {
             select(existing)
             if existing.page == .setup && existing.canPreview { existing.startDemo() }
+            return
+        }
+        if showingWelcome && selected.isBlankDraft {
+            selected.startDemo()
+            select(selected)
             return
         }
         let sample = SyncModel()
@@ -209,7 +316,7 @@ private struct ProjectRow: View {
     @EnvironmentObject private var library: ProjectLibrary
 
     private var needsAttention: Bool {
-        !model.issue.isEmpty || model.blocked || model.status == "retry" || model.pending > 0
+        model.indicator == .attention || model.indicator == .retry
     }
 
     private var detail: String {
@@ -223,7 +330,7 @@ private struct ProjectRow: View {
 
     @ViewBuilder private var options: some View {
         Button(L("重命名…")) {
-            name = model.displayName
+            name = library.title(for: model)
             rename = true
         }
         if model.page == .active && !model.blocked {
@@ -231,8 +338,8 @@ private struct ProjectRow: View {
                 model.send(["cmd": model.paused ? "start" : "pause"])
             }.disabled(model.busy)
         }
-        if !model.folder.isEmpty {
-            Button(L("在访达中打开")) { NSWorkspace.shared.open(URL(fileURLWithPath: model.folder)) }
+        if model.projectFolder != nil {
+            Button(L("在访达中打开")) { model.openFolder() }
         }
         Divider()
         Button(L("从列表移除…"), role: .destructive) { remove = true }.disabled(model.busy)
@@ -242,13 +349,13 @@ private struct ProjectRow: View {
         HStack(spacing: 2) {
             Button(action: select) {
                 HStack(spacing: 12) {
-                    Image(systemName: model.isDemo ? "doc.text" : "folder")
+                    Image(systemName: model.indicator.icon)
                         .font(.system(size: 17, weight: .light))
-                        .foregroundStyle(ink.opacity(selected ? 0.92 : 0.66))
+                        .foregroundStyle(needsAttention ? seal : ink.opacity(selected ? 0.92 : 0.66))
                         .frame(width: 18)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: model.displayName)
+                        Text(verbatim: library.title(for: model))
                             .font(.system(size: 14, weight: selected ? .medium : .regular))
                             .lineLimit(1).truncationMode(.middle)
                         HStack(spacing: 8) {
@@ -256,7 +363,7 @@ private struct ProjectRow: View {
                                 Text(L("演示")).fixedSize()
                                 Rectangle().fill(hairline).frame(width: 1, height: 10)
                             }
-                            Text(!model.issue.isEmpty ? L("需要处理") : model.stateTitle)
+                            Text(model.indicatorTitle)
                                 .foregroundStyle(needsAttention ? seal : ink.opacity(0.65))
                                 .lineLimit(1)
                         }
@@ -295,7 +402,7 @@ private struct ProjectRow: View {
         } message: {
             Text(L("只更改 LeafLink 中显示的名称。"))
         }
-        .alert(L("从列表移除“{0}”？", model.displayName), isPresented: $remove) {
+        .alert(L("从列表移除“{0}”？", library.title(for: model)), isPresented: $remove) {
             Button(L("取消"), role: .cancel) {}
             Button(L("移除"), role: .destructive) { library.remove(model) }
         } message: {
@@ -403,12 +510,11 @@ private struct LibrarySidebar: View {
             .padding(.horizontal, 24).padding(.vertical, 16)
             Rectangle().fill(hairline).frame(height: 0.75).padding(.horizontal, 22)
             HStack(spacing: 10) {
-                Circle().fill(library.requiresAttention ? seal : ink.opacity(library.activeCount > 0 ? 0.84 : 0.32))
-                    .frame(width: 6, height: 6)
-                Text(library.requiresAttention ? L("需要处理") : library.activityLabel)
+                Image(systemName: library.statusIcon).font(.system(size: 14))
+                Text(library.activityLabel)
                     .font(.callout).foregroundStyle(ink.opacity(0.69)).lineLimit(1)
                 Spacer(minLength: 2)
-                if library.activeCount > 0 {
+                if library.canPause {
                     Button { library.pauseAll() } label: {
                         Image(systemName: "pause.circle").frame(width: 32, height: 34).contentShape(Rectangle())
                     }.buttonStyle(.plain).help(L("全部暂停")).accessibilityLabel(L("全部暂停"))
@@ -435,10 +541,13 @@ private struct WorkspaceBar: View {
     @State private var launchError = ""
     @State private var hoveredTab: WorkspaceTab?
 
-    private var hasFolder: Bool { !model.folder.isEmpty && !model.createCopy }
-    private var folder: URL { URL(fileURLWithPath: model.folder, isDirectory: true) }
+    private var hasFolder: Bool { model.projectFolder != nil }
 
     private func openEditor() {
+        guard let folder = model.existingFolder else {
+            launchError = L("无法打开项目，请确认所选文件夹仍然存在。")
+            return
+        }
         let workspace = NSWorkspace.shared
         guard let editor = ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"]
             .compactMap({ workspace.urlForApplication(withBundleIdentifier: $0) }).first else {
@@ -486,16 +595,16 @@ private struct WorkspaceBar: View {
     private var selection: some View {
         HStack(spacing: 8) {
             Button {
-                library.showSidebar.toggle()
+                library.toggleSidebar()
             } label: {
                 Image(systemName: "sidebar.left").font(.system(size: 16, weight: .light))
                     .frame(width: 34, height: 36).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("切换项目侧栏")).help(L("切换项目侧栏") + "  ⌘⌃S")
-            if !library.showSidebar || library.tab != .sync {
-                Text(verbatim: model.displayName).lineLimit(1).truncationMode(.middle)
-                    .help(model.displayName)
+            if library.compact || !library.showSidebar || library.tab != .sync {
+                Text(verbatim: library.title(for: model)).lineLimit(1).truncationMode(.middle)
+                    .help(library.title(for: model))
             }
         }
     }
@@ -504,7 +613,7 @@ private struct WorkspaceBar: View {
         HStack(spacing: 11) {
             if model.page == .setup || library.tab != .sync {
                 Button {
-                    NSWorkspace.shared.open(folder)
+                    model.openFolder()
                 } label: {
                     Image(systemName: "folder").font(.system(size: 16, weight: .light))
                         .frame(width: 32, height: 36).contentShape(Rectangle())
@@ -554,7 +663,7 @@ private struct ProjectPanes: View {
             Text(L("编译本地 LaTeX 项目")).paperTitle(23)
             Text(L("选择一个含有 .tex 文件的文件夹即可开始，无需连接 Overleaf。"))
                 .foregroundStyle(.secondary)
-            Button(L("选择文件夹…")) { model.createCopy = false; model.folder = ""; model.chooseFolder() }
+            Button(L("选择文件夹…")) { model.createCopy = false; model.chooseFolder() }
                 .buttonStyle(PaperButton(primary: true)).padding(.top, 10)
                 .disabled(model.busy || model.closing)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -569,7 +678,7 @@ private struct ProjectPanes: View {
                     .onAppear { openedFiles = true }
                     .mounted(page == .files)
             }
-            if (openedPDF || page == .typeset) && !model.folder.isEmpty && !model.createCopy && !startingDemo {
+            if (openedPDF || page == .typeset) && model.projectFolder != nil && !startingDemo {
                 TypesetView(folder: model.folder)
                     .onAppear { openedPDF = true }
                     .mounted(page == .typeset)
@@ -577,7 +686,7 @@ private struct ProjectPanes: View {
             if page == .typeset {
                 if startingDemo {
                     ProgressView(L("正在准备示例论文…"))
-                } else if model.folder.isEmpty || model.createCopy {
+                } else if model.projectFolder == nil {
                     emptyFolder()
                 }
             }
@@ -638,13 +747,42 @@ private struct QuickGuide: View {
     }
 }
 
-struct LibraryWindow: View {
+private struct Welcome: View {
     @ObservedObject private var language = AppLanguage.shared
     @ObservedObject var library: ProjectLibrary
 
     var body: some View {
+        VStack(spacing: 22) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 98, height: 98)
+                .accessibilityHidden(true)
+            Text("LeafLink").font(.custom("Baskerville", size: 42))
+            Text(L("在 Mac 与 Overleaf 之间双向同步 LaTeX 论文。"))
+                .font(.system(size: 15))
+            HStack(spacing: 12) {
+                Button(L("连接我的论文")) { library.add() }
+                    .buttonStyle(PaperButton(primary: true)).keyboardShortcut(.defaultAction)
+                Button(L("先看示例")) { library.demo() }.buttonStyle(PaperButton())
+            }
+            .padding(.top, 12)
+            Text(L("示例只在本机运行，无需 Overleaf 账号。"))
+                .foregroundStyle(.secondary).font(.callout)
+        }
+        .foregroundStyle(ink)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+            LanguagePicker().menuStyle(.borderlessButton).fixedSize().padding(26)
+        }
+    }
+}
+
+struct LibraryWindow: View {
+    @ObservedObject private var language = AppLanguage.shared
+    @ObservedObject var library: ProjectLibrary
+    @State private var showLanguageHint = false
+
+    private var workspace: some View {
         HStack(spacing: 0) {
-            if library.showSidebar {
+            if !library.compact && library.showSidebar {
                 LibrarySidebar(library: library)
                 Rectangle().fill(hairline).frame(width: 0.65)
             }
@@ -657,14 +795,52 @@ struct LibraryWindow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }.frame(minWidth: 760, minHeight: 594)
+            }
         }
-        .frame(minWidth: library.showSidebar ? 1009 : 760, minHeight: 594)
+        .disabled(library.sidebarOverlay)
+        .overlay(alignment: .leading) {
+            if library.compact && library.sidebarOverlay {
+                ZStack(alignment: .leading) {
+                    Button { library.sidebarOverlay = false } label: {
+                        Color.black.opacity(0.15).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(L("收起项目侧栏"))
+                    LibrarySidebar(library: library)
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            Group {
+                if library.showingWelcome { Welcome(library: library) }
+                else { workspace }
+            }
+            .onAppear { library.updateWidth(geometry.size.width) }
+            .onChange(of: geometry.size.width) { library.updateWidth($0) }
+        }
+        .frame(minWidth: 680, minHeight: 594)
         .background(paper)
         .tint(accent)
+        .onChange(of: language.selection) { _ in showLanguageHint = true }
+        .overlay(alignment: .top) {
+            if showLanguageHint {
+                Text(menuLanguageHint)
+                    .padding(12).background(sidebarPaper)
+                    .overlay { Rectangle().strokeBorder(hairline, lineWidth: 1) }
+                    .padding(.top, 62).allowsHitTesting(false)
+                    .task(id: language.selection) {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        if !Task.isCancelled { showLanguageHint = false }
+                    }
+            }
+        }
         .sheet(isPresented: $library.showGuide) {
             QuickGuide { library.demo() }
         }
+        .onChange(of: library.tab) { _ in library.sidebarOverlay = false }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LeafLink.previewReady"))) { note in
             if let id = note.object as? UUID, library.selectedID == id { library.tab = .sync }
         }
@@ -686,8 +862,17 @@ struct LibraryWindow: View {
     weak var library: ProjectLibrary?
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let library, library.isWriting else { return .terminateNow }
+        guard let library else { return .terminateNow }
         if library.shuttingDown { return .terminateLater }
+        if library.hasDrafts {
+            let alert = NSAlert()
+            alert.messageText = L("有尚未连接的项目")
+            alert.informativeText = L("未通过预览的项目设置只保留到本次退出。退出不会删除论文文件。")
+            alert.addButton(withTitle: L("继续编辑"))
+            alert.addButton(withTitle: L("放弃设置并退出"))
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
+        guard library.isWriting else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = L("有项目正在同步")
         alert.informativeText = L("等待本轮同步完成后再退出，可以避免中断文件传输。")
@@ -698,6 +883,102 @@ struct LibraryWindow: View {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) { library?.disconnectAll() }
+}
+
+private struct Preferences: View {
+    @ObservedObject private var language = AppLanguage.shared
+    @AppStorage("LeafLink.notifyStops") private var notifyStops = false
+    @State private var loginStatus: SMAppService.Status = .notRegistered
+    @State private var loginError = ""
+    @State private var waiting = false
+    @State private var notificationDenied = false
+
+    private var bundled: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+
+    private func refresh() {
+        guard bundled else { return }
+        loginStatus = SMAppService.mainApp.status
+        if notifyStops {
+            Task {
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                if settings.authorizationStatus != .authorized && !waiting && notifyStops {
+                    notifyStops = false
+                    notificationDenied = true
+                }
+            }
+        }
+    }
+
+    private func changeLogin(_ enabled: Bool) {
+        guard bundled else { return }
+        loginError = ""
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch {
+            loginError = error.localizedDescription
+        }
+        loginStatus = SMAppService.mainApp.status
+    }
+
+    private func changeNotifications(_ enabled: Bool) {
+        guard bundled && !waiting else { return }
+        notificationDenied = false
+        guard enabled else { notifyStops = false; return }
+        waiting = true
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let granted = try? await center.requestAuthorization(options: [.alert, .sound])
+            notifyStops = granted == true
+            notificationDenied = !notifyStops
+            waiting = false
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker(L("应用语言"), selection: $language.selection) {
+                    ForEach(Language.allCases, id: \.self) { option in Text(option.name).tag(option) }
+                }
+                .id(language.selection)
+                Text(L("部分 macOS 菜单将在重新打开 LeafLink 后更新。"))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle(L("登录时打开 LeafLink"), isOn: Binding(get: {
+                    loginStatus == .enabled || loginStatus == .requiresApproval
+                }, set: changeLogin)).disabled(!bundled)
+                if loginStatus == .requiresApproval {
+                    Button(L("在系统设置中允许登录项")) { SMAppService.openSystemSettingsLoginItems() }
+                } else if !loginError.isEmpty {
+                    Text(loginError).foregroundStyle(seal)
+                }
+                Toggle(L("同步意外停止时通知"), isOn: Binding(get: { notifyStops }, set: changeNotifications))
+                    .disabled(waiting || !bundled)
+                if notificationDenied {
+                    Text(L("通知未开启。请在系统设置的「通知」中允许 LeafLink 发送通知。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped).frame(width: 452).fixedSize(horizontal: false, vertical: true)
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+}
+
+@MainActor private func showAbout() {
+    let credits = NSMutableAttributedString(string: L("独立开发的开源应用，与 Overleaf 无隶属关系。") + "\n\n")
+    let home = "https://github.com/leochenminrui/LeafLink"
+    credits.append(NSAttributedString(string: L("项目主页"), attributes: [.link: URL(string: home)!]))
+    credits.append(NSAttributedString(string: "   ·   "))
+    credits.append(NSAttributedString(string: "GPL-3.0-only", attributes: [.link: URL(string: home + "/blob/main/LICENSE")!]))
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.alignment = .center
+    credits.addAttributes([.paragraphStyle: paragraph, .font: NSFont.systemFont(ofSize: 12),
+                           .foregroundColor: NSColor.labelColor], range: NSRange(location: 0, length: credits.length))
+    NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
 }
 
 private struct LibraryMenu: View {
@@ -712,22 +993,24 @@ private struct LibraryMenu: View {
 
     var body: some View {
         Text("LeafLink · " + library.activityLabel)
-        ForEach(library.projects) { model in
+        ForEach(library.showingWelcome ? [] : library.projects) { model in
             Button {
                 library.select(model)
                 present()
             } label: {
-                Label("\(model.displayName) · \(model.stateTitle)",
-                      systemImage: model.id == library.selectedID ? "checkmark" : model.isDemo ? "doc.text" : "folder")
+                Label("\(library.title(for: model)) · \(model.indicatorTitle)", systemImage: model.indicator.icon)
             }
         }
         Divider()
-        Button(L("全部暂停")) { library.pauseAll() }.disabled(library.activeCount == 0)
+        Button(L("全部暂停")) { library.pauseAll() }.disabled(!library.canPause)
         Button(L("恢复已暂停的项目")) { library.resumeAll() }.disabled(library.pausedCount == 0)
         Divider()
         Button(L("添加项目…")) { library.add(); present() }
         Button(L("显示主窗口")) { present() }
         LanguagePicker()
+        #if compiler(>=5.9)
+        if #available(macOS 14.0, *) { SettingsLink { Text(L("设置…")) } }
+        #endif
         Button(L("退出 LeafLink")) { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
@@ -738,6 +1021,9 @@ private struct LibraryCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button(L("关于 LeafLink")) { showAbout() }
+        }
         CommandGroup(replacing: .newItem) {
             Button(L("添加项目…")) {
                 library.add()
@@ -745,13 +1031,15 @@ private struct LibraryCommands: Commands {
             }.keyboardShortcut("n")
         }
         CommandMenu(L("项目")) {
-            Button(L("同步")) { library.tab = .sync }.keyboardShortcut("1")
-            Button(L("文件")) { library.tab = .files }.keyboardShortcut("2")
-            Button(L("编译与 PDF")) { library.tab = .typeset }.keyboardShortcut("3")
-            Divider()
-            Button(L("上一个项目")) { library.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
-            Button(L("下一个项目")) { library.step(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
-            Button(L("切换项目侧栏")) { library.showSidebar.toggle() }.keyboardShortcut("s", modifiers: [.control, .command])
+            Group {
+                Button(L("同步")) { library.tab = .sync }.keyboardShortcut("1")
+                Button(L("文件")) { library.tab = .files }.keyboardShortcut("2")
+                Button(L("编译与 PDF")) { library.tab = .typeset }.keyboardShortcut("3")
+                Divider()
+                Button(L("上一个项目")) { library.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
+                Button(L("下一个项目")) { library.step(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
+                Button(L("切换项目侧栏")) { library.toggleSidebar() }.keyboardShortcut("s", modifiers: [.control, .command])
+            }.disabled(library.showingWelcome)
         }
         CommandGroup(replacing: .help) {
             Button(L("快速入门")) {
@@ -782,10 +1070,13 @@ struct LeafLink: App {
         .windowResizability(.contentMinSize)
         .commands { LibraryCommands(library: library) }
 
+        // Settings supplies the standard application menu item and ⌘, on macOS 13+.
+        Settings { Preferences() }
+
         MenuBarExtra {
             LibraryMenu(library: library)
         } label: {
-            Image(systemName: library.requiresAttention ? "exclamationmark.triangle" : "leaf")
+            Image(systemName: library.statusIcon)
                 .accessibilityLabel("LeafLink " + library.activityLabel)
         }
     }

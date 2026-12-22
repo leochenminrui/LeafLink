@@ -161,6 +161,8 @@ def simulate(folder: Path, bare_path: Path, side: str):
 
     if side != "local":
         head = _git(repo, "rev-parse", "--verify", "refs/heads/main").decode().strip()
+        if not _git(repo, "ls-tree", "--name-only", head, "--", name).strip():
+            raise FileNotFoundError(2, "Missing demo file", name)
         old = _git(repo, "show", head + ":" + name)
         if side == "remote":
             _publish(repo, {name: old + extra("edit")}, head)

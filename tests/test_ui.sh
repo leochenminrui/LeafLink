@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/LeafLink UI.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
-mkdir -p home "示例" "论文 A" "论文 B"
+mkdir -p home "示例" "论文 A/nested" "论文 B"
 
 # Exclude only the views. Exercise the production Process, pipes, reply decoder,
 # SyncModel and ProjectLibrary together without opening an app window.
@@ -22,6 +22,10 @@ extension AppLanguage {
 
 final class MemoryDefaults {
     static let standard = MemoryDefaults()
+    static let globalDomain = "test.system"
+    func persistentDomain(forName name: String) -> [String: Any]? {
+        name == Self.globalDomain ? ["AppleLanguages": ["en-US"]] : nil
+    }
     private(set) var stored: [String: Any] = [:]
     func string(forKey key: String) -> String? { stored[key] as? String }
     func stringArray(forKey key: String) -> [String]? { stored[key] as? [String] }
@@ -66,21 +70,77 @@ final class MemoryDefaults {
         model.interval = temporary ? "90" : "120"
         precondition(model.canPreview)
         model.preview()
-        precondition(model.token.isEmpty)
+        precondition(model.token == "DEMO_FAKE_" + label)
         await settle(model)
         precondition(model.saved && model.page == .preview && model.total == 2)
         precondition(model.address.hasPrefix("https://www.overleaf.com/project/"))
         if temporary {
-            precondition(model.pending == 1 && model.items.first?.diff?.count == 500_000)
+            precondition(model.pending == 1 && model.items.first?.diff?.first?.local?.count == 500_000)
             model.send(["cmd": "resolve", "path": "main.tex", "choice": "local"])
             await settle(model)
             precondition(model.pending == 0 && model.items.first?.choice == "local")
             precondition(model.page == .preview)
         }
-        model.send(["cmd": "start"])
+        precondition(model.needsRiskConfirmation)
+        model.startConfirmed()
+        precondition(!model.needsRiskConfirmation)
         await settle(model)
         precondition(model.page == .active && model.status == "watching")
         precondition(model.sent == 1 && model.received == 1 && model.lastSuccess != nil)
+    }
+
+    static func checkSetup(_ library: ProjectLibrary, _ other: SyncModel) async {
+        library.add()
+        let draft = library.selected
+        let root = FileManager.default.currentDirectoryPath
+        let id = String(repeating: "3", count: 24)
+        draft.token = "DEMO_FAKE_RETRY"
+        precondition(draft.connectionIssue?.contains(L("本地目录")) == true)
+        draft.folder = "/"
+        precondition(draft.existingFolder == nil && draft.projectFolder == nil)
+        draft.selectedFolder = root + "/论文 B"
+        for url in ["https://www.overleaf.com/read/test", "https://www.overleaf.com/123456abc",
+                    "https://www.overleaf.com/project/\(id)/invite/invitation", "https://evil.example/\(id)"] {
+            draft.address = url
+            precondition(!draft.canPreview && draft.connectionIssue != nil)
+        }
+        draft.address = "git clone https://git@git.overleaf.com/" + String(repeating: "1", count: 24)
+        draft.preview()
+        precondition(draft.issue.contains(other.displayName) && !draft.busy)
+        draft.address = id
+        draft.folder = other.folder + "/nested"
+        draft.preview()
+        precondition(draft.issue.contains(other.displayName) && !draft.busy)
+        draft.folder = root
+        draft.preview()
+        precondition(draft.issue.contains(other.displayName) && !draft.busy)
+        draft.folder = root + "/论文 B"
+        draft.createCopy = true
+        draft.selectedFolder = root
+        draft.downloadName = "../invalid"
+        precondition(!draft.canPreview)
+        draft.createCopy = false
+        precondition(draft.selectedFolder == root + "/论文 B")
+        draft.createCopy = true
+        precondition(draft.selectedFolder == root && draft.projectFolder == nil)
+        draft.downloadName = "论文 C"
+        draft.address = String(repeating: "4", count: 24)
+        draft.preview()
+        await wait("failed preview") { !draft.busy && !draft.closing }
+        precondition(draft.page == .setup && !draft.issue.isEmpty && !draft.saved)
+        precondition(draft.token == "DEMO_FAKE_RETRY" && !draft.issue.contains(draft.token))
+        draft.address = id
+        draft.preview()
+        await settle(draft)
+        let downloaded = root + "/论文 C-1"
+        precondition(!draft.createCopy && draft.folder == downloaded && draft.displayName == "论文 C-1")
+        precondition(draft.needsRiskConfirmation)
+        draft.startConfirmed()
+        await settle(draft)
+        precondition(draft.existingFolder?.path == URL(fileURLWithPath: downloaded).resolvingSymlinksInPath().path && draft.page == .active)
+        precondition(SyncModel(id: draft.id).folder == downloaded)
+        library.remove(draft)
+        await settle(draft)
     }
 
     static func checkLanguages(_ library: ProjectLibrary, _ a: SyncModel, _ b: SyncModel) {
@@ -104,6 +164,7 @@ final class MemoryDefaults {
         for (choice, label) in [(Language.chinese, "语言"), (.english, "Language"), (.japanese, "言語")] {
             language.selection = choice
             precondition(AppLanguage.reloadForTest().selection == choice && L("语言") == label)
+            precondition(MemoryDefaults.standard.stringArray(forKey: "AppleLanguages") == [choice.rawValue])
             precondition(library.activeCount == 2 && [a.folder, b.folder] == folders)
             precondition(a.displayName == "声景研究" && b.displayName == "原稿 {1}")
             for project in [a, b] {
@@ -119,31 +180,123 @@ final class MemoryDefaults {
         }
         language.selection = .system
         precondition(AppLanguage.reloadForTest().selection == .system)
+        precondition(MemoryDefaults.standard.object(forKey: "AppleLanguages") == nil)
+        precondition(L("语言") == "Language")
         a.customName = names[0]
         b.customName = names[1]
     }
 
-    static func main() async {
+    static func checkBackups() throws {
+        let manager = FileManager.default
+        let tmp = URL(fileURLWithPath: manager.currentDirectoryPath).resolvingSymlinksInPath()
+        let root = tmp.appendingPathComponent("state/backups")
+        let project = tmp.appendingPathComponent("论文 A")
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        let empty = try BackupEntry.list(in: root)
+        precondition(empty.isEmpty)
+        let data = Data("Before sync".utf8)
+        for path in ["20260101-080900-11111111/网页/notes.tex", "20260102-151030-22222222/本地/章节/测试 A.tex"] {
+            let file = root.appendingPathComponent(path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+        }
+        let link = tmp.appendingPathComponent("link")
+        try manager.createSymbolicLink(at: link, withDestinationURL: project)
+        let entries = try BackupEntry.list(in: root)
+        precondition(entries.count == 2 && entries[0].path == "章节/测试 A.tex" && entries[1].side == "网页")
+        precondition(entries[0].timestamp == "2026-01-02  15:10:30")
+        let destination = tmp.appendingPathComponent("restored.tex")
+        try entries[0].saveCopy(to: destination, projects: [project], root: root)
+        let restored = try Data(contentsOf: destination)
+        precondition(restored == data)
+        let other = tmp.appendingPathComponent("another-paper")
+        try manager.createDirectory(at: other, withIntermediateDirectories: true)
+        for file in [destination, other.appendingPathComponent("new.tex"), project.appendingPathComponent("new.tex"), link.appendingPathComponent("new.tex"),
+                     root.appendingPathComponent("new.tex")] {
+            do {
+                try entries[1].saveCopy(to: file, projects: [project, other], root: root)
+                fatalError("Unsafe backup export")
+            } catch {}
+        }
+        try manager.removeItem(at: entries[0].file)
+        try manager.createSymbolicLink(at: entries[0].file, withDestinationURL: destination)
+        let remaining = try BackupEntry.list(in: root)
+        precondition(remaining.count == 1)
+        do {
+            try entries[0].saveCopy(to: tmp.appendingPathComponent("bad.tex"), projects: [project], root: root)
+            fatalError("Backup link followed")
+        } catch {}
+    }
+
+    static func main() async throws {
+        try checkBackups()
         signal(SIGPIPE, SIG_IGN)
         let prefs = MemoryDefaults.standard
+        // No demo process or credentials by default. Both first-run choices
+        // reuse the blank project, and only verified projects are persisted.
+        let drafts = ProjectLibrary(defaults: MemoryDefaults())
+        let blank = drafts.selected
+        precondition(drafts.showingWelcome && !blank.isDemo && !blank.busy)
+        precondition(!drafts.hasDrafts && drafts.activeCount == 0 && drafts.statusIcon == "bolt.slash")
+        drafts.add()
+        precondition(!drafts.showingWelcome && drafts.selected === blank)
+        blank.address = "https://DEMO_FAKE_USER@example.invalid"
+        blank.token = "DEMO_FAKE_TOKEN"
+        drafts.add()
+        precondition(drafts.hasDrafts && drafts.projects.count == 2)
+        precondition(drafts.title(for: blank) != drafts.title(for: drafts.selected))
+        drafts.remove(blank)
+        precondition(!drafts.hasDrafts && blank.token.isEmpty)
+        drafts.updateWidth(680)
+        drafts.toggleSidebar()
+        precondition(drafts.compact && drafts.sidebarOverlay)
+        drafts.select(drafts.selected)
+        precondition(!drafts.sidebarOverlay)
+        drafts.updateWidth(1120)
+        precondition(!drafts.compact && drafts.showSidebar)
+
         let library = ProjectLibrary()
+        precondition(library.showingWelcome)
+        library.demo()
+        precondition(!library.showingWelcome && library.projects.count == 1)
         let demo = library.selected
         await settle(demo)
-        precondition(demo.isDemo && !demo.saved)
+        precondition(demo.isDemo && !demo.saved && !library.hasDrafts)
+        precondition(!ProjectLibrary().showingWelcome)
+        demo.resetDemo()
+        await settle(demo)
+        precondition(prefs.string(forKey: "LeafLink.demoID")?.count == 36 && !demo.needsRiskConfirmation)
         library.remove(demo)
         await settle(demo)
 
         let a = library.selected
         await connect(a, temporary: true)
+        await checkSetup(library, a)
         library.add()
         let b = library.selected
         await connect(b, temporary: false)
         precondition(a.id != b.id && library.activeCount == 2)
         checkLanguages(library, a, b)
+        b.refreshFiles()
+        await settle(b)
+        precondition(b.page == .active && b.status == "watching" && b.total == 3)
+        b.changeTiming(delay: "3", interval: "100")
+        await settle(b)
+        precondition(b.status == "watching" && SyncModel(id: b.id).interval == "100")
+        b.changeTiming(delay: "7", interval: "120")
+        await settle(b)
+        precondition(b.status == "watching" && SyncModel(id: b.id).delay == "7")
+        precondition(library.statusIcon == "arrow.triangle.2.circlepath")
+        a.status = "retry"
+        precondition(library.activeCount == 1 && library.statusIcon == "clock.arrow.circlepath")
+        b.status = "retry"
+        precondition(library.activeCount == 0 && library.canPause)
         library.pauseAll()
         await settle(a)
         await settle(b)
-        precondition(library.pausedCount == 2)
+        precondition(library.pausedCount == 2 && library.activeCount == 0 && library.statusIcon == "pause.circle")
+        precondition(a.history.first?.symbol == "pause.circle")
+        precondition(SyncModel(id: b.id).history.first?.symbol == "pause.circle")
         library.resumeAll()
         await settle(a)
         await settle(b)
@@ -152,13 +305,14 @@ final class MemoryDefaults {
         a.saveScope(exclusions: ["intro.tex"], inclusions: ["表格.csv"], patterns: ["old/*"])
         await settle(a)
         precondition(a.page == .preview && b.page == .active)
+        precondition(library.activeCount == 1 && library.statusIcon == "doc.text.magnifyingglass")
         precondition(a.scope.first?.path == "表格.csv" && a.scope.first?.selected == true)
         precondition(a.inclusions == ["表格.csv"] && a.exclusions == ["intro.tex"])
         precondition(a.patterns == ["old/*"] && b.patterns.isEmpty)
         a.refreshScope()
         await settle(a)
         precondition(a.page == .preview && a.patterns == ["old/*"])
-        a.send(["cmd": "start"])
+        a.startConfirmed()
         await settle(a)
         b.send(["cmd": "sync"])
         await settle(b)
@@ -178,10 +332,12 @@ final class MemoryDefaults {
         precondition(second.remember && second.autoResume && second.interval == "120")
         precondition(second.delay == "7" && second.lastSuccess != nil)
         precondition(first.token.isEmpty && second.token.isEmpty)
+        precondition(!second.history.isEmpty && !second.needsRiskConfirmation)
         reopened.restore()
         await wait("saved project to resume") { second.status == "watching" }
         precondition(first.page == .setup && !first.busy && first.issue.isEmpty)
 
+        precondition(!first.resumeNotice.isEmpty)
         reopened.remove(first)
         precondition(!first.saved && reopened.selectedID == b.id)
         precondition(!prefs.stored.keys.contains { $0.contains(a.id.uuidString) })
@@ -193,7 +349,7 @@ final class MemoryDefaults {
         precondition(single.projects.count == 1 && !single.selected.saved)
         precondition(!prefs.stored.keys.contains { $0.contains(b.id.uuidString) })
         precondition(prefs.stringArray(forKey: libraryKey) == [])
-        print("Passed: worker pipe, conflict preview, temporary token, scope, languages, two projects, restore, removal")
+        print("Passed: onboarding, draft protection, compact sidebar, menu indicators, worker pipe, conflict preview, temporary token, scope, languages, two projects, restore, removal")
     }
 }
 SWIFT
@@ -212,12 +368,30 @@ items = []
 for raw in sys.stdin:
     req = json.loads(raw)
     command = req["cmd"]
+    if command == "timing":
+        assert (req["delay"], req["interval"]) in ((3,100), (7,120))
+        send("timing")
+        continue
+    if command == "files":
+        send("files", count=3, scope=[])
+        continue
     if command == "demo":
         send("preview", url="demo", folder=os.path.abspath("示例"), items=[], count=0)
         continue
     if command == "preview":
         url = "https://www.overleaf.com/project/" + req["url"].split("/")[-1]
         folder = req["folder"]
+        if req["create"]:
+            assert folder == os.getcwd() and req["folderName"] == "论文 C"
+            assert req["token"] == "DEMO_FAKE_RETRY"
+            if url.endswith("4"*24):
+                send("error", message="Git 等待超时，请检查网络。")
+            else:
+                assert url.endswith("3"*24)
+                folder = os.path.abspath("论文 C-1")
+                os.mkdir(folder)
+                send("preview", url=url, folder=folder, count=1, items=[])
+            continue
         temp = url.endswith("1"*24)
         assert folder == os.path.abspath("论文 A" if temp else "论文 B")
         assert req["remember"] is not temp and not req["create"]
@@ -229,7 +403,8 @@ for raw in sys.stdin:
         send("progress", message="准备中")
         if temp:
             items = [dict(path="intro.tex", kind="upload"),
-                     dict(path="main.tex", kind="conflict", diff="测"*500000)]
+                     dict(path="main.tex", kind="conflict", diff=[
+                         dict(local="测"*500000, localLine=1, remote="test", remoteLine=1, changed=True)])]
     if command in ("preview", "resolve", "scope", "review"):
         if command == "resolve":
             assert req["path"] == "main.tex" and req["choice"] == "local"

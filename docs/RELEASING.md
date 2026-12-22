@@ -11,7 +11,7 @@ Add a line to the Unreleased section of all three languages in [CHANGELOG.md](..
 1. Prepare it on a new branch from the latest `main`:
 
    ```bash
-   git switch -c release/v2.1.1 origin/main
+   git switch -c release/v2.2.1 origin/main
    python3 scripts/prepare_release.py prepare --bump patch   # or minor, major
    python3 scripts/prepare_release.py notes                  # read the notes
    ```
@@ -21,7 +21,7 @@ Add a line to the Unreleased section of all three languages in [CHANGELOG.md](..
 2. Open a pull request and merge it when its checks pass.
 3. When the macOS workflow passes on `main`, the [Release workflow](../.github/workflows/release.yml) publishes `LeafLink-X.Y.Z-macOS-universal.zip` with its SHA-256. Wait for it before you merge another release pull request.
 
-**The first release** uses the version already in `mac/Info.plist` (2.1.0). Run `prepare --bump none` on `release/v2.1.0`.
+**The first release** uses the version already in `mac/Info.plist` (2.2.0). Run `prepare --bump none` on `release/v2.2.0`.
 
 ## Test or retry
 

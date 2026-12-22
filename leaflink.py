@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """LeafLink: two-way LaTeX folder sync over the Overleaf Git bridge."""
 import argparse
+import codecs
+import copy
 import difflib
 import fcntl
 import fnmatch
@@ -38,13 +40,41 @@ class NetworkError(LinkError):
 
 def project_id(url):
     url = re.sub(r'^git\s+clone\s+', '', url.strip())
-    if re.match(r"^https://(?:(?:www|cn)\.)?overleaf\.com/project/", url):
-        url = re.split("[?#]", url, 1)[0]
+    site = r"https://(?:(?:www|cn)\.)?overleaf\.com/"
+    if re.match(site + r"read(?:/|$)", url):
+        raise LinkError("项目地址是只读链接。请申请编辑权限，再粘贴编辑页地址。")
+    if re.match(site + r"(?:invite|join|share|[0-9]+[a-zA-Z]|project/[^/?#]+(?:/|\?[^#]*)(?:invite|join|share))", url):
+        raise LinkError("项目地址是邀请或分享链接。请先在浏览器中打开，再复制编辑页地址。")
+    if re.match(site + "project/", url):
+        url = re.split("[?#]", url, maxsplit=1)[0]
     prefix = r'https://(?:(?:(?:www|cn)\.)?overleaf\.com/project/|(?:git@)?git\.overleaf\.com/)'
     match = re.fullmatch(rf'(?:{prefix})?([a-fA-F0-9]{{24}})(?:\.git)?/?', url)
     if not match:
-        raise LinkError("请粘贴 Overleaf 项目编辑页地址、Git 地址或 24 位项目 ID。请勿把令牌放进地址。")
+        raise LinkError("项目地址无效。请粘贴编辑页地址、Git 地址或 24 位项目 ID。请勿把令牌放进地址。")
     return match[1].lower()
+
+
+def download_folder(parent, name, url):
+    pid = project_id(url)
+    if (not isinstance(name, str) or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            or any(c in name for c in "/\\:")):
+        raise LinkError("文件夹名称不能以点开头，也不能包含斜杠、反斜杠、冒号或控制字符。")
+    stem = normalize(name.strip()) or "Overleaf-" + pid[-8:]
+    if stem.startswith("."):
+        raise LinkError("文件夹名称不能以点开头，也不能包含斜杠、反斜杠、冒号或控制字符。")
+    if len(stem.encode()) > 251:  # Leave room for a collision suffix up to -999.
+        raise LinkError("文件夹名称过长，请缩短后再试。")
+    root = Path(parent).expanduser()
+    if not root.is_absolute() or not root.is_dir() or root.resolve() == Path("/"):
+        raise LinkError("请选择有效的保存位置，不能使用磁盘根目录。")
+    for serial in range(1000):
+        dest = root / (stem if not serial else f"{stem}-{serial}")
+        try:
+            dest.mkdir(mode=0o700)
+            return dest
+        except FileExistsError:
+            continue
+    raise LinkError("无法建立空目录，请重新选择下载位置。")
 
 
 def key(value):
@@ -132,16 +162,17 @@ class Project:
         self.directory = (root.st_dev, root.st_ino)
         state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
-            for name in (self.id, key(self.folder)):
-                self._lock(state_dir, name, fcntl.LOCK_EX,
-                           "该文件夹或 Overleaf 项目已在另一会话中打开，请先关闭那个会话。")
+            self._lock(state_dir, self.id, fcntl.LOCK_EX,
+                       f"Overleaf 项目（ID 末尾 {self.id[-8:]}）已打开。请先断开原连接。")
+            self._lock(state_dir, key(self.folder), fcntl.LOCK_EX,
+                       f"文件夹「{self.folder.name}」已打开。请先断开原连接。")
             # Siblings may share ancestors, but another project must not own one.
             # Device and inode also identify case aliases on the same volume.
             for path in (self.folder, *self.folder.parents):
                 info = root if path == self.folder else path.stat()
                 mode = fcntl.LOCK_EX if path == self.folder else fcntl.LOCK_SH
                 self._lock(state_dir, f"dir-{info.st_dev}-{info.st_ino}", mode,
-                           "该目录与已打开的项目重叠。请选择独立目录，或先断开另一个项目。")
+                           f"目录「{path.name}」与已打开的项目重叠。请选择独立目录。")
             self._check_folder()
             self.session.mkdir(mode=0o700, exist_ok=True)
             (self.session / "backups").mkdir(mode=0o700, exist_ok=True)
@@ -243,6 +274,8 @@ class Project:
         if not self.branch:
             raise LinkError("远端没有可用的 main 或 master 分支。请先在 Overleaf 创建项目并保存一个文件。")
         self.head = heads["overleaf/" + self.branch]
+
+    def save_token(self):
         if self.token and self.remember:
             try:
                 self._git("credential-osxkeychain", "store",
@@ -431,11 +464,28 @@ class Project:
     def resume_key(self):
         return key((self.directory, self.active_branch, self.rules, sorted(self.filters.items())))
 
-    def can_resume(self):
+    def resume_problem(self):
         last = self.session / "last-start"
-        return (last.exists() and last.read_text() == self.resume_key()
-                and not any(i["kind"] in ASK or (i["kind"] == "upload" and self.versions[i["path"]][0] is None)
-                            for i in self.review["items"]))
+        if not last.exists():
+            return "尚未启动过同步，请先核对文件。"
+        if last.read_text() != self.resume_key():
+            return "目录、分支或同步规则有变，未自动恢复。请重新核对文件。"
+        if any(i["kind"] in ASK for i in self.review["items"]):
+            return "存在冲突或删除，未自动恢复。请先选择保留的版本。"
+        if any(i["kind"] == "upload" and self.versions[i["path"]][0] is None for i in self.review["items"]):
+            return "有新的本地文件待上传，未自动恢复。请核对文件后启动同步。"
+        return ""
+
+    def can_resume(self):
+        return not self.resume_problem()
+
+    def inspect_files(self):
+        # Share only the serialized Git transport. Refreshing a list must not
+        # change the active branch guard, approved versions or pending edits.
+        scan = copy.copy(self)
+        scan.cache = self.cache.copy()
+        scan._collect()
+        return scan.scope
 
     def _merge(self, name, base, local, remote):
         if Path(name).suffix.lower()[1:] not in TEXT:
@@ -460,18 +510,50 @@ class Project:
                 atomic_file(file, right)
                 file.chmod(0o400)
             item["remotePath"] = str(file)
-        if Path(name).suffix.lower()[1:] in TEXT and local and remote:
-            left = self._local_bytes(name, local)
-            if max(len(left), len(right)) <= 512 * 1024:
-                a, b = [data.decode("utf-8", "replace").splitlines() for data in (left, right)]
-                diff = difflib.unified_diff(a, b, "本地", "Overleaf", n=2, lineterm="")
-                lines = []
-                for i, line in enumerate(diff):
-                    if i == 120:
-                        lines.append("… 差异已截断，请打开完整文件。")
-                        break
-                    lines.append(line[:800] + ("…" if len(line) > 800 else ""))
-                item["diff"] = "\n".join(lines)
+        # Keep raw text separate from labels. Missing sides get no line numbers,
+        # so a deleted file is distinguishable from a blank line or empty file.
+        left = self._local_bytes(name, local) if local else None
+        item["localSize"] = len(left) if local else None
+        item["remoteSize"] = len(right) if remote else None
+        if Path(name).suffix.lower()[1:] not in TEXT | EXTRA | {"svg", "eps", "ps"}:
+            return
+        limit = 512 * 1024
+        contents = (left or b"", right or b"")
+        if any(b"\0" in data for data in contents):
+            return
+        if any(len(data) > limit for data in contents):
+            if local and remote:
+                return  # Comparing prefixes could hide the only change.
+            # Still let the author inspect the beginning of a deleted document.
+            item["truncated"] = True
+        try:
+            # A byte cap can split a UTF-8 character. Ignore only that unfinished character.
+            decoder = codecs.getincrementaldecoder("utf-8")
+            a, b = [decoder().decode(data[:limit], final=len(data) <= limit).splitlines(keepends=True)
+                    for data in contents]
+        except UnicodeDecodeError:
+            return
+        rows = item["diff"] = []
+        for group in difflib.SequenceMatcher(None, a, b).get_grouped_opcodes(n=2):
+            for tag, i, end_i, j, end_j in group:
+                for offset in range(max(end_i - i, end_j - j)):
+                    if len(rows) == 120:
+                        item["truncated"] = True
+                        return
+                    row = {"changed": tag != "equal"}
+                    for side, lines, index, end in (("local", a, i + offset, end_i),
+                                                    ("remote", b, j + offset, end_j)):
+                        if index < end:
+                            text = lines[index].rstrip("\r\n")
+                            row[side + "Line"] = index + 1
+                            row[side] = text[:800]
+                            if len(text) > 800:
+                                row[side] += "…"
+                                item["truncated"] = True
+                    if (row["changed"] and i + offset < end_i and j + offset < end_j
+                            and a[i + offset].rstrip("\r\n") == b[j + offset].rstrip("\r\n")):
+                        row["ending"] = True
+                    rows.append(row)
 
     def preview(self):
         self._collect()
@@ -507,7 +589,8 @@ class Project:
         self.reviewed_versions = self.versions
         self.review = {"items": items, "count": sum(bool(l or r) for _, l, r in self.versions.values()), "url": self.url,
                        "backupPath": str(self.session / "backups")}
-        self.review.update(self.filters, scope=self.scope, folder=str(self.folder))
+        self.review.update(self.filters, scope=self.scope, folder=str(self.folder),
+                           firstConnection=not (self.session / "last-start").exists())
         return self.review
 
     def resolve(self, name, choice):
@@ -690,7 +773,10 @@ class Session:
                 import demo
                 self.demo = demo
                 self.progress("正在准备离线示例…")
-                folder, remote = demo.create_demo(DEFAULT_STATE, uid)
+                try:
+                    folder, remote = demo.create_demo(DEFAULT_STATE, uid)
+                except ValueError as exc:
+                    raise LinkError("示例无法载入。请检查示例目录或重置示例。") from exc
                 self.project = Project(folder, key(uid)[:24], DEFAULT_STATE / "DemoSync", test_remote=remote)
                 self.project.url = "demo"
             else:
@@ -700,23 +786,14 @@ class Session:
                     raise LinkError("本次使用需要填写 Git 令牌。")
                 folder = req["folder"]
                 if req.get("create"):
-                    parent = Path(folder).expanduser()
-                    stem = "Overleaf-" + project_id(req["url"])[-8:]
-                    for serial in range(1000):
-                        dest = parent / (stem if not serial else stem + "-" + str(serial))
-                        try:
-                            dest.mkdir(mode=0o700)
-                            folder = str(dest)
-                            break
-                        except FileExistsError:
-                            continue
-                    else:
-                        raise LinkError("无法建立空目录，请重新选择下载位置。")
+                    dest = download_folder(folder, req.get("folderName", ""), req["url"])
+                    folder = str(dest)
                 try:
                     self.project = self.factory(folder, req["url"], token=token)
                     self.project.remember = remember
                     self.project.progress = self.progress
                     self.project.preview()
+                    self.project.save_token()
                 except Exception:
                     if req.get("create"):
                         try:
@@ -727,15 +804,33 @@ class Session:
             if self.demo:
                 self.project.progress = self.progress
                 self.project.preview()
-            self.show_review()
-            if (self.demo and not unresolved(self.project.review["items"])) or (
-                    req.get("resume") and self.project.can_resume()):
+            reason = self.project.resume_problem() if req.get("resume") else ""
+            self.show_review(reason)
+            if (self.demo and not unresolved(self.project.review["items"])) or (req.get("resume") and not reason):
                 self.run_sync()
         elif not self.project:
             raise LinkError("请先连接项目。")
         elif action == "simulate" and self.demo and self.mode == "watching":
-            self.demo.simulate(self.project.folder, Path(self.project.remote), req["side"])
+            try:
+                self.demo.simulate(self.project.folder, Path(self.project.remote), req["side"])
+            except FileNotFoundError as exc:
+                raise LinkError("示例缺少文件：%s。请恢复文件或重置示例。" % Path(exc.filename).name) from exc
+            except ValueError as exc:
+                raise LinkError("无法演示修改。请先同步笔记，或重置示例。") from exc
             self.run_sync()
+        elif action == "files":
+            scope = self.project.inspect_files()
+            self.emit(dict(event="files", scope=scope, count=sum(i["selected"] for i in scope)))
+        elif action == "timing":
+            delay, interval = int(req["delay"]), int(req["interval"])
+            if not 2 <= delay <= 120 or not 30 <= interval <= 3600:
+                raise LinkError("保存等待应为 2–120 秒，网页检查间隔应为 30–3600 秒。")
+            self.delay, self.interval = delay, interval
+            if self.mode == "watching":
+                self.check = self.clock() + interval
+                if self.due is not None:
+                    self.due = self.clock() + delay
+            self.emit(dict(event="timing"))
         elif action in ("scope", "review"):
             self.mode = "preview"
             if action == "scope":
@@ -809,7 +904,9 @@ class Session:
                 message = "文件读写失败，请检查目录权限、文件名和可用空间（系统错误 %s）。" % error.errno
             else:
                 message = "请检查输入、文件名与 .leaflinkignore 的 UTF-8 编码。"
-            if self.mode in ("idle", "preview"):
+            if request and request.get("cmd") in ("files", "timing"):
+                self.emit(dict(event=request["cmd"], message=message))
+            elif self.mode in ("idle", "preview"):
                 if self.mode == "idle":
                     self.close()
                 self.emit({"event":"error", "message":message})

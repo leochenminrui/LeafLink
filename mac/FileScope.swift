@@ -152,7 +152,7 @@ struct FileScopeView: View {
             Spacer(minLength: 4)
             if model.page != .setup {
                 if model.busy { ProgressView().controlSize(.small) }
-                Button(L("刷新")) { model.refreshScope() }
+                Button(L("刷新")) { model.refreshFiles() }
                     .fixedSize().disabled(model.busy || dirty)
                     .help(dirty ? L("请先应用或取消更改") : L("重新读取文件列表"))
                 Button(L("排除规则") + (patterns.isEmpty ? "" : "  \(patterns.count)")) { showRules = true }
