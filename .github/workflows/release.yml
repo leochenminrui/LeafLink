@@ -68,7 +68,8 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.release == 'true'
-    runs-on: macos-15
+    # Use the Intel runner pool. mac/package.sh still builds and verifies both architectures.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     permissions:
       contents: read

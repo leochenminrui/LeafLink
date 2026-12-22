@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-15
+    # Use the Intel runner pool. mac/package.sh still builds and verifies both architectures.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
