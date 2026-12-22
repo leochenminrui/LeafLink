@@ -14,9 +14,7 @@ LeafLink は、Mac 上の LaTeX フォルダと Overleaf のプロジェクト�
 
 ## ダウンロード
 
-[最新リリース](https://github.com/leochenminrui/LeafLink/releases/latest)から ZIP をダウンロードして展開し、LeafLink を「アプリケーション」に移動します。Apple シリコンと Intel の Mac に対応し、macOS 13 以降と、Python と Git を含む Xcode Command Line Tools（`xcode-select --install`）が必要です。
-
-LeafLink は Apple の公証を受けていないため、新しい版をダウンロードするたびに、macOS が初回の起動をブロックします。一度開こうとしてから、「システム設定」→「プライバシーとセキュリティ」で「このまま開く」をクリックしてください。
+Apple シリコンと Intel Mac 用のユニバーサル ZIP は[リリース一覧](https://github.com/leochenminrui/LeafLink/releases)から入手できます。まだ公開されていない場合は、下記の手順でビルドしてください。ダウンロード版はアドホック署名のみで、Apple の公証を受けていません。
 
 ## ビルドと起動
 

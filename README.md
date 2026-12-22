@@ -14,9 +14,7 @@ LeafLink follows macOS by default. Use the globe to choose English, Simplified C
 
 ## Install
 
-Download the ZIP from the [latest release](https://github.com/leochenminrui/LeafLink/releases/latest), unzip it, and move LeafLink to Applications. It runs on Apple silicon and Intel Macs with macOS 13 or later, and needs the Xcode Command Line Tools for Python and Git (`xcode-select --install`).
-
-LeafLink is not notarized by Apple, so macOS blocks the first launch of each version you download. Try to open it once, then click **Open Anyway** under **System Settings → Privacy & Security**.
+Check [Releases](https://github.com/leochenminrui/LeafLink/releases) for a universal Mac ZIP. If none is available, build from source below. Downloaded builds are ad hoc signed and have no Apple notarization.
 
 ## Install from source
 

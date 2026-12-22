@@ -125,11 +125,12 @@ class ReleaseTests(unittest.TestCase):
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         os.chdir(self.root)
-        ci, published = {}, set()
+        ci, published, merged = {}, set(), set()
 
         def check(dry_run=False):
             out = io.StringIO()
             with mock.patch.object(release, "ci_state", lambda repo, sha: ci.get(sha)), \
+                    mock.patch.object(release, "merged_to_main", lambda repo, sha: sha in merged), \
                     mock.patch.object(release, "is_published", lambda repo, tag: tag in published), \
                     mock.patch.object(release, "tag_commit", lambda tag: None), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -148,6 +149,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIsNone(check())
         ci[tested] = ("completed", "success")
         ci[self.commit("Later change")] = ("completed", "success")
+        self.assertEqual(check()["release"], "false")  # direct push
+        merged.add(tested)
         result = check()
         self.assertEqual((result["release"], result["sha"], result["tag"]), ("true", tested, "v2.1.0"))
 

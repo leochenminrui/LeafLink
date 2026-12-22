@@ -14,9 +14,7 @@ LeafLink 是独立开发的开源应用，通过 [Overleaf 官方 Git 接口](ht
 
 ## 下载安装
 
-从[最新版本](https://github.com/leochenminrui/LeafLink/releases/latest)下载 ZIP，解压后将 LeafLink 移到「应用程序」。支持 Apple 芯片和 Intel Mac，需要 macOS 13 或更高版本，以及提供 Python 和 Git 的 Xcode 命令行工具（`xcode-select --install`）。
-
-LeafLink 未经 Apple 公证，每次下载新版本后，macOS 都会阻止首次打开。先尝试打开一次，再到「系统设置 → 隐私与安全性」点「仍要打开」。
+可在[版本页面](https://github.com/leochenminrui/LeafLink/releases)查找适配 Apple 芯片和 Intel 的通用 ZIP。若暂无安装包，请按下方步骤从源码构建。下载版使用临时签名，未经 Apple 公证。
 
 ## 从源码安装
 

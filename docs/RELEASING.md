@@ -1,6 +1,6 @@
 # Releasing LeafLink
 
-Merging a release pull request into `main` publishes the release. GitHub Actions builds the app, tags the commit, writes the notes and uploads the ZIP. Other merges publish nothing.
+Merging a release pull request into `main` publishes the release. GitHub Actions builds the app, tags the commit, writes the notes and uploads the ZIP. A direct push cannot publish a release. Use a merge or squash commit for the release PR.
 
 ## With each change
 
@@ -26,6 +26,7 @@ Add a line to the Unreleased section of all three languages in [CHANGELOG.md](..
 ## Test or retry
 
 - **Dry run:** Actions → Release → Run workflow with `dry_run` checked builds the latest `main` and keeps the ZIP and notes as an artifact. Nothing is published. Do this after changing the workflow or the build scripts.
+- If the tag already has a draft, review its notes and assets first. The workflow will stop and leave it intact.
 - **Retry:** run the workflow without `dry_run`, or wait for the next passing run on `main`. If the macOS workflow failed on the release commit, re-run that first. If the code is at fault, fix it and release the next version.
 - **GitHub refuses to create the tag** ("Resource not accessible by integration"): this can happen when workflow files changed on `main` after the release commit. Push the tag for the commit shown in the `check` job yourself, then retry.
 - **Local package:** `bash mac/package.sh` writes the same ZIP to `build/release/`.

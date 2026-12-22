@@ -201,6 +201,12 @@ def tag_commit(tag):
     return lines[-1].split()[0] if lines else None
 
 
+def merged_to_main(repo, sha):
+    pulls = json.loads(run("gh", "api", f"repos/{repo}/commits/{sha}/pulls"))
+    return any(pr.get("merged_at") and pr["base"]["ref"] == "main"
+               and pr["merge_commit_sha"] == sha for pr in pulls)
+
+
 def decide(tag, sha, ci, tag_sha=None):
     """(action, message) for a version that is prepared and not published."""
     if tag_sha and tag_sha != sha:
@@ -228,6 +234,8 @@ def check(root, repo, dry_run):
     else:
         sha, ci = find_release(repo, prepared_commits(version))
         action, message = decide(tag, sha, ci, tag_commit(tag))
+        if action == "release" and not merged_to_main(repo, sha):
+            action, message = "skip", f"{sha} was not merged through a pull request into main."
     print(f"::{'error' if action == 'error' else 'notice'}::{message}", file=sys.stderr)
     if action != "error":
         print(f"release={'true' if action == 'release' else 'false'}\nsha={sha}\nversion={version}\ntag={tag}")

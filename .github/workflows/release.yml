@@ -17,7 +17,7 @@ on:
       dry_run:
         description: Build the latest main without publishing anything
         type: boolean
-        default: false
+        default: true
 
 permissions: {}
 
@@ -42,6 +42,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       release: ${{ steps.find.outputs.release }}
       sha: ${{ steps.find.outputs.sha }}
@@ -118,14 +119,13 @@ jobs:
           if [ -n "$existing" ] && [ "$existing" != "$SHA" ]; then
             echo "::error::Tag $TAG points at $existing, not at the release commit $SHA"; exit 1
           fi
-          # Drafts left by a failed run are replaced; a published release is never touched.
+          # Leave existing drafts, manual notes and attachments untouched.
           releases=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
                        --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')
-          while read -r id draft; do
-            [ -n "$id" ] || continue
-            [ "$draft" = true ] || { echo "::error::$TAG is already published"; exit 1; }
-            gh api -X DELETE "repos/$GH_REPO/releases/$id"
-          done <<<"$releases"
+          if [ -n "$releases" ]; then
+            echo "::error::A release or draft already exists for $TAG. Review it before retrying."
+            exit 1
+          fi
 
           # GitHub creates the tag when the draft is published, so until then nothing is public.
           gh release create "$TAG" --draft --target "$SHA" --title "LeafLink $VERSION" \
