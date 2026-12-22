@@ -12,6 +12,10 @@ LeafLink は、Mac 上の LaTeX フォルダと Overleaf のプロジェクト�
 
 **表示言語**は初期設定で macOS に従います。ウインドウ上部の地球アイコンから日本語、英語、中国語（簡体字）に切り替えられます。選択した言語は再起動後も保持されます。
 
+## ダウンロード
+
+Apple シリコンと Intel Mac 用のユニバーサル ZIP は[リリース一覧](https://github.com/leochenminrui/LeafLink/releases)から入手できます。まだ公開されていない場合は、下記の手順でビルドしてください。ダウンロード版はアドホック署名のみで、Apple の公証を受けていません。
+
 ## ビルドと起動
 
 macOS 13 以降と Xcode Command Line Tools が必要です。未導入の場合は、ターミナルで `xcode-select --install` を実行し、インストールの完了を待ちます。

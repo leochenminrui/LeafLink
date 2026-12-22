@@ -1,5 +1,6 @@
 #!/bin/bash
 # Build an ad hoc signed native bundle for the current Mac.
+# LEAFLINK_ARCHS="arm64 x86_64" builds a universal one (used by mac/package.sh).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 dest=${1:-"$root/build/LeafLink.app"}
@@ -40,8 +41,17 @@ cp -RX "$root/mac/"*.lproj "$resources/"
 cp -X "$root/mac/Info.plist" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
-swiftc -parse-as-library -O -target "$(uname -m)-apple-macosx13.0" \
-    "$root/mac/Language.swift" "$root/mac/LeafLink.swift" "$root/mac/Library.swift" "$root/mac/FileScope.swift" "$root/mac/Typeset.swift" -o "$app/Contents/MacOS/LeafLink"
+binaries=()
+for arch in ${LEAFLINK_ARCHS:-$(uname -m)}; do
+    swiftc -parse-as-library -O -target "$arch-apple-macosx13.0" \
+        "$root/mac/Language.swift" "$root/mac/LeafLink.swift" "$root/mac/Library.swift" "$root/mac/FileScope.swift" "$root/mac/Typeset.swift" -o "$stage/LeafLink-$arch"
+    binaries+=("$stage/LeafLink-$arch")
+done
+if [[ ${#binaries[@]} -eq 1 ]]; then
+    mv "${binaries[0]}" "$app/Contents/MacOS/LeafLink"
+else
+    lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/LeafLink"
+fi
 swift "$root/mac/Icon.swift" "$stage/LeafLink.iconset"
 iconutil -c icns "$stage/LeafLink.iconset" -o "$resources/LeafLink.icns"
 # iCloud may place Finder metadata on an app created inside Documents.
